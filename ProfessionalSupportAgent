@@ -1,0 +1,223 @@
+from typing import TypedDict, Annotated, Optional
+
+from langgraph.graph import StateGraph, END
+from langgraph.graph.message import add_messages
+
+from langchain_core.messages import BaseMessage, AIMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from langchain_community.document_loaders import TextLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+from langchain_community.vectorstores import FAISS
+from langchain_community.embeddings import HuggingFaceEmbeddings
+
+from langchain_community.tools.ddg_search import DuckDuckGoSearchRun
+from langgraph.checkpoint.memory import MemorySaver
+
+from pydantic import BaseModel, Field
+
+
+memory = MemorySaver()
+
+llm = ChatGoogleGenerativeAI(
+    model="gemini-2.5-flash",
+    temperature=0
+)
+
+loader = TextLoader("84.txt.utf-8")
+docs = loader.load()
+
+splitter = RecursiveCharacterTextSplitter(
+    chunk_size=500,
+    chunk_overlap=50,
+)
+chunks = splitter.split_documents(docs)
+
+embeddings = HuggingFaceEmbeddings(
+    model_name="sentence-transformers/all-MiniLM-L6-v2"
+)
+
+vectorstore = FAISS.from_documents(chunks, embeddings)
+similarity_k = 3
+
+
+rag_prompt = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        "Answer ONLY from the supplied context.\n\nIf the answer is not present in the context, say exactly:\nI don't know from the provided document.\n\nContext:\n{context}"
+    ),
+    ("human", "{question}")
+])
+
+rag_chain = rag_prompt | llm | StrOutputParser()
+
+synthesis_prompt = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        """You are an expert synthesizer. Your task is to compine the result from
+        an internal document system with the results that comes from the web
+        if the internal document system gave 'I don't know' Or something like that relay
+        only on the web search. Otherwise, blend both answers to make the best answer
+        Internal Documnet Answer:
+        {rag_answer}
+
+        Web Search Result
+        {web_result}
+
+        """
+    ),
+    ("human","{question}")
+])
+synthesis_chain = synthesis_prompt|llm|StrOutputParser()
+
+
+class GradeHallucination(BaseModel):
+    binary_score: str = Field(description="yes or no")
+
+hallucination_grader = llm.with_structured_output(GradeHallucination)
+
+class GradeWebAnswer(BaseModel):
+    binary_score: str = Field(description="Does the answer contain useful information that addresses the question? yes or no")
+
+web_answer_grader = llm.with_structured_output(GradeWebAnswer)
+
+class NoResultResponse(BaseModel):
+    answer: Optional[str] = Field(None)
+    source: str = Field("none")
+    reason: str = Field("Could not find relevant information in either retrieved documents or web search results")
+
+
+class AgentState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+    retrieved_docs: list[str]
+    retrieval_score: float
+    hallucination_score: str
+    web_search_useful: str
+    rag_answer: str
+
+
+def get_current_question(state: AgentState) -> str:
+    """Finds the most recent human question in the message history."""
+    for message in reversed(state["messages"]):
+        if isinstance(message, HumanMessage):
+            return message.content
+    return ""
+
+
+def retrieve(state: AgentState):
+    question = get_current_question(state)
+    docs_and_scores = vectorstore.similarity_search_with_score(question, k=similarity_k)
+
+    docs = [d[0] for d in docs_and_scores]
+    scores = [d[1] for d in docs_and_scores]
+    best_score = float(min(scores)) if scores else 100.0 # Convert to standard float
+
+    return {
+        "retrieved_docs": [d.page_content for d in docs],
+        "retrieval_score": best_score
+    }
+
+def rag_node(state: AgentState):
+    question = get_current_question(state)
+    context = "\n\n".join(state["retrieved_docs"])
+    answer = rag_chain.invoke({"context": context, "question": question})
+    return {"rag_answer": answer}
+
+def hallucination_node(state: AgentState):
+    docs = "\n\n".join(state["retrieved_docs"])
+    answer = state["rag_answer"]
+
+    result = hallucination_grader.invoke(
+        f"Retrieved Documents:\n\n{docs}\n\nGenerated Answer:\n\n{answer}\n\nIs the answer fully supported by the documents?\nReturn yes or no."
+    )
+    return {"hallucination_score": result.binary_score}
+
+search_tool = DuckDuckGoSearchRun()
+
+def web_node(state: AgentState):
+    question = get_current_question(state)
+    result = search_tool.run(question)
+    return {"messages": [AIMessage(content=result)]}
+
+def grade_web_answer_node(state: AgentState):
+    question = get_current_question(state)
+    answer = state["messages"][-1].content
+
+    prompt = f"Question:\n{question}\n\nAnswer:\n{answer}\n\nDetermine whether the answer contains useful information that directly addresses the question.\n\nReturn:\n- yes = useful answer found\n- no = answer does not answer the question"
+    result = web_answer_grader.invoke(prompt)
+    return {"web_search_useful": result.binary_score}
+
+def synthesize_node(state: AgentState):
+  question = get_current_question(state)
+  rag_answer = state.get("rag_answer", "No answer found in internal documents.")
+
+  web_result = state["messages"][-1].content
+  combined_answer = synthesis_chain.invoke({
+      "question":question,
+      "rag_answer":rag_answer,
+      "web_result":web_result
+
+  })
+  return {"messages": [AIMessage(content=combined_answer)]}
+
+def finalize_rag_node(state: AgentState):
+    return {"messages": [AIMessage(content=state["rag_answer"])]}
+
+def structured_fallback_node(state: AgentState):
+    fallback = NoResultResponse()
+    return {"messages": [AIMessage(content=fallback.model_dump_json())]}
+
+
+def route_after_retrieval(state: AgentState):
+    threshold = 1.0
+    if state["retrieval_score"] < threshold:
+        return "rag"
+    return "web"
+
+def route_after_hallucination(state: AgentState):
+    if state["hallucination_score"] == "yes":
+        return "finalize_rag"
+    return "web"
+
+def route_after_web_grading(state: AgentState):
+    if state["web_search_useful"] == "yes":
+        return "synthesize"
+    return "fallback"
+
+
+graph = StateGraph(AgentState)
+
+graph.add_node("retrieve", retrieve)
+graph.add_node("rag", rag_node)
+graph.add_node("hallucination", hallucination_node)
+graph.add_node("finalize_rag",finalize_rag_node)
+graph.add_node("web", web_node)
+graph.add_node("web_grader", grade_web_answer_node)
+graph.add_node("synthesize",synthesize_node)
+graph.add_node("fallback", structured_fallback_node)
+
+graph.set_entry_point("retrieve")
+
+graph.add_conditional_edges("retrieve", route_after_retrieval)
+graph.add_edge("rag", "hallucination")
+graph.add_conditional_edges("hallucination", route_after_hallucination)
+graph.add_edge("web", "web_grader")
+graph.add_conditional_edges("web_grader", route_after_web_grading)
+graph.add_edge("finalize_rag",END)
+graph.add_edge("synthesize",END)
+graph.add_edge("fallback", END)
+
+app = graph.compile(checkpointer=memory)
+
+
+config = {"configurable": {"thread_id": "1"}}
+response = app.invoke(
+    {"messages": [HumanMessage(content="Who created the creature?")]},
+    config=config
+)
+
+print(response["messages"][-1].content)
