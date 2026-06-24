@@ -39,9 +39,6 @@ The agent is designed as a stateful graph that implements control loops for info
          ▼                    ▼                 ▼
       [ END ]              [ END ]           [ END ]
 
-```
-
-```
 
 1. **Retrieve**: Queries a local FAISS vector index using `all-MiniLM-L6-v2` embeddings. 
 2. **Route (Proximity)**: If the vector distance score is below `1.0`, the system routes to the local knowledge base. Otherwise, it defaults directly to Web Search.
@@ -50,7 +47,7 @@ The agent is designed as a stateful graph that implements control loops for info
 
 ---
 
-## 🛠️ Tech Stack
+##  Tech Stack
 
 * **Orchestration:** LangGraph (StateGraph)
 * **LLM Engine:** ChatGoogleGenerativeAI (`gemini-2.5-flash`)
@@ -70,7 +67,6 @@ Ensure you have Python 3.10+ installed on your system.
 ### Installation
 
 1. Clone the repository:
-   
    
 2. Install the required dependencies:
 ```bash
